@@ -2,12 +2,20 @@ name: Use a short External Workflow with 28
 
 on:
   workflow_dispatch:
+  # Optional: uncomment to run automatically on a schedule
+  # schedule:
+  #   - cron: '0 */6 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   generate-matrix:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      has_files: ${{ steps.set-matrix.outputs.has_files }}
     steps:
       - name: Set up Rclone
         uses: AnimMouse/setup-rclone@v1.12.0
@@ -16,40 +24,38 @@ jobs:
 
       - name: Generate build matrix
         id: set-matrix
+        shell: bash
         run: |
-            # Read the file and create a matrix object
-            files=$(rclone lsf "GD_rapm:input" --files-only -R | head -n256)
-            matrix="["
-            while read -r file; do
-              matrix+="\"$file\", "
-            done <<< "$files"
-            matrix="${matrix::-2}]"  # Remove trailing comma and space
-            echo "::set-output name=matrix::$matrix"
-  
+          set -euo pipefail
+          files_json=$(rclone lsf "GD_rapm:input" --files-only -R | jq -R -s -c 'split("\n") | map(select(length > 0)) | .[:256]')
+          count=$(printf '%s' "$files_json" | jq 'length')
+          echo "Found $count file(s) to process"
+          {
+            echo "matrix=$files_json"
+            echo "has_files=$([ "$count" -gt 0 ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
   build:
     needs: generate-matrix
+    if: needs.generate-matrix.outputs.has_files == 'true'
     strategy:
       matrix:
-          file: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
-      fail-fast: true
+        file: ${{ fromJson(needs.generate-matrix.outputs.matrix) }}
+      fail-fast: false
     runs-on: ubuntu-latest
     steps:
-
       - name: Checkout Private Repository
         uses: actions/checkout@v7.0.1
         with:
           repository: ${{ secrets.REPO }}
           token: ${{ secrets.ACCESS_TOKEN }}
 
-      - name: Run Install
+      - name: Ensure ffmpeg is installed
         run: |
-          sudo apt update
-          sudo apt install ffmpeg -y
-
-#      - name: Cache APT packages
-#        uses: awalsh128/cache-apt-pkgs-action@v1.4.2
-#        with:
-#          packages: ffmpeg
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
 
       - name: Set up Rclone
         uses: AnimMouse/setup-rclone@v1.12.0
