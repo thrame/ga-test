@@ -27,7 +27,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          files_json=$(rclone lsf "GD_rapm:input" --files-only -R | jq -R -s -c 'split("\n") | map(select(length > 0)) | .[:256]')
+          files_json=$(rclone lsf "GD_rapm:input" --files-only -R --ignore-case \
+          --include "*.{mp4,mov,mkv,m4v,webm,avi,3gp}" \
+          | jq -R -s -c 'split("\n") | map(select(length > 0)) | .[:256]')
           count=$(printf '%s' "$files_json" | jq 'length')
           echo "Found $count file(s) to process"
           {
