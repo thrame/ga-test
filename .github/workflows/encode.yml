@@ -1,0 +1,250 @@
+name: Encode Videos
+
+on:
+  workflow_dispatch:
+    inputs:
+      split_threshold_mb:
+        description: 'Auto-split files >= size (MiB)'
+        required: false
+        default: '1500'
+        type: string
+      chunk_size_mb:
+        description: 'Target chunk size for split files (MiB)'
+        required: false
+        default: '1000'
+        type: string
+      crf:
+        description: 'x265 CRF quality'
+        required: false
+        default: '24'
+        type: string
+      preset:
+        description: 'x265 preset'
+        required: false
+        default: 'slow'
+        type: choice
+        options:
+          - medium
+          - slow
+          - slower
+      min_saving_percent:
+        description: 'Minimum size savings (%) to keep encoded file'
+        required: false
+        default: '10'
+        type: string
+  # Optional: uncomment to run automatically on a schedule
+  # schedule:
+  #   - cron: '0 */6 * * *'
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      single_files: ${{ steps.set-matrix.outputs.single_files }}
+      has_single: ${{ steps.set-matrix.outputs.has_single }}
+      chunk_jobs: ${{ steps.set-matrix.outputs.chunk_jobs }}
+      has_chunks: ${{ steps.set-matrix.outputs.has_chunks }}
+      merge_jobs: ${{ steps.set-matrix.outputs.merge_jobs }}
+      has_merges: ${{ steps.set-matrix.outputs.has_merges }}
+    steps:
+      - name: Set up Rclone
+        uses: AnimMouse/setup-rclone@v1.12.0
+        with:
+          rclone_config: ${{ secrets.RCLONE_CONFIG }}
+
+      - name: Plan encoding matrix
+        id: set-matrix
+        shell: bash
+        env:
+          SPLIT_THRESHOLD_MB: ${{ inputs.split_threshold_mb || '1500' }}
+          CHUNK_SIZE_MB: ${{ inputs.chunk_size_mb || '1000' }}
+        run: |
+          set -euo pipefail
+
+          raw_json=$(rclone lsjson "gdrive_rapm:input" --files-only -R --ignore-case \
+            --include "*.{mp4,mov,mkv,m4v,webm,avi,3gp}" \
+            --retries 5 --low-level-retries 10 --retries-sleep 10s)
+
+          plan_json=$(printf '%s' "$raw_json" | jq -c \
+            --argjson split_mb "$SPLIT_THRESHOLD_MB" \
+            --argjson chunk_mb "$CHUNK_SIZE_MB" '
+              ($split_mb * 1024 * 1024) as $split_bytes
+              | ($chunk_mb * 1024 * 1024) as $chunk_bytes
+              | ([.[] | select(.Size < $split_bytes) | .Path] | .[:256]) as $single_files
+              | ([.[] | select(.Size >= $split_bytes) | {
+                  file: .Path,
+                  size: .Size,
+                  total_chunks: (
+                    (((.Size + $chunk_bytes - 1) / $chunk_bytes) | floor) as $c
+                    | if $c < 2 then 2 elif $c > 6 then 6 else $c end
+                  )
+                }]) as $large_candidates
+              | (reduce $large_candidates[] as $item (
+                  {total: 0, merges: [], chunks: []};
+                  if (.total + $item.total_chunks) <= 256 then
+                    .total += $item.total_chunks
+                    | .merges += [{file: $item.file, total_chunks: $item.total_chunks}]
+                    | .chunks += ([range(1; $item.total_chunks + 1) | {
+                        file: $item.file,
+                        chunk: .,
+                        total_chunks: $item.total_chunks
+                      }])
+                  else
+                    .
+                  end
+                )) as $split_plan
+              | {
+                  single_files: $single_files,
+                  has_single: (($single_files | length) > 0),
+                  chunk_jobs: $split_plan.chunks,
+                  has_chunks: (($split_plan.chunks | length) > 0),
+                  merge_jobs: $split_plan.merges,
+                  has_merges: (($split_plan.merges | length) > 0)
+                }
+            ')
+
+          single_files=$(printf '%s' "$plan_json" | jq -c '.single_files')
+          has_single=$(printf '%s' "$plan_json" | jq -r '.has_single')
+          chunk_jobs=$(printf '%s' "$plan_json" | jq -c '.chunk_jobs')
+          has_chunks=$(printf '%s' "$plan_json" | jq -r '.has_chunks')
+          merge_jobs=$(printf '%s' "$plan_json" | jq -c '.merge_jobs')
+          has_merges=$(printf '%s' "$plan_json" | jq -r '.has_merges')
+
+          {
+            echo "single_files=$single_files"
+            echo "has_single=$has_single"
+            echo "chunk_jobs=$chunk_jobs"
+            echo "has_chunks=$has_chunks"
+            echo "merge_jobs=$merge_jobs"
+            echo "has_merges=$has_merges"
+          } >> "$GITHUB_OUTPUT"
+
+          single_count=$(printf '%s' "$single_files" | jq 'length')
+          merge_count=$(printf '%s' "$merge_jobs" | jq 'length')
+          chunk_count=$(printf '%s' "$chunk_jobs" | jq 'length')
+
+          {
+            echo "### Encoding Plan"
+            echo "- Split threshold: ${SPLIT_THRESHOLD_MB} MiB (chunk target: ${CHUNK_SIZE_MB} MiB)"
+            echo "- Single-runner files: ${single_count}"
+            echo "- Split files: ${merge_count} (${chunk_count} chunk jobs)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  encode-single:
+    needs: plan
+    if: needs.plan.outputs.has_single == 'true'
+    timeout-minutes: 330
+    strategy:
+      matrix:
+        file: ${{ fromJson(needs.plan.outputs.single_files) }}
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Private Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ secrets.REPO }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      - name: Set up Rclone
+        uses: AnimMouse/setup-rclone@v1.12.0
+        with:
+          rclone_config: ${{ secrets.RCLONE_CONFIG }}
+
+      - name: Encode Video
+        env:
+          file: ${{ matrix.file }}
+          CRF: ${{ inputs.crf || '24' }}
+          PRESET: ${{ inputs.preset || 'slow' }}
+          MIN_SAVING_PERCENT: ${{ inputs.min_saving_percent || '10' }}
+        run: |
+          chmod +x scripts/encode.sh
+          ./scripts/encode.sh
+
+  encode-chunk:
+    needs: plan
+    if: needs.plan.outputs.has_chunks == 'true'
+    timeout-minutes: 330
+    strategy:
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.chunk_jobs) }}
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Private Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ secrets.REPO }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      - name: Set up Rclone
+        uses: AnimMouse/setup-rclone@v1.12.0
+        with:
+          rclone_config: ${{ secrets.RCLONE_CONFIG }}
+
+      - name: Encode Video Chunk
+        env:
+          file: ${{ matrix.file }}
+          chunk_index: ${{ matrix.chunk }}
+          total_chunks: ${{ matrix.total_chunks }}
+          CRF: ${{ inputs.crf || '24' }}
+          PRESET: ${{ inputs.preset || 'slow' }}
+        run: |
+          chmod +x scripts/encode-chunk.sh
+          ./scripts/encode-chunk.sh
+
+  merge-chunks:
+    needs: [plan, encode-chunk]
+    if: always() && needs.plan.outputs.has_merges == 'true' && (needs.encode-chunk.result == 'success' || needs.encode-chunk.result == 'failure')
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.merge_jobs) }}
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Private Repository
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ secrets.REPO }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      - name: Set up Rclone
+        uses: AnimMouse/setup-rclone@v1.12.0
+        with:
+          rclone_config: ${{ secrets.RCLONE_CONFIG }}
+
+      - name: Merge Video Chunks
+        env:
+          file: ${{ matrix.file }}
+          total_chunks: ${{ matrix.total_chunks }}
+          MIN_SAVING_PERCENT: ${{ inputs.min_saving_percent || '10' }}
+        run: |
+          chmod +x scripts/merge-chunks.sh
+          ./scripts/merge-chunks.sh
